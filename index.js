@@ -25,9 +25,10 @@ import { mkdtempSync, cpSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Accelerator } from './lib/accelerator.mjs';
 import { SmartController } from './lib/smart.mjs';
+import { AdaptiveRouter } from './lib/adaptive.mjs';
 import { curateDomain, pickAlive } from './lib/curator.mjs';
 import { isBadResult } from './lib/verify.mjs';
-import { readHosts, parseOwnBlock, missingManaged, detectConflicts } from './lib/hosts.mjs';
+import { readHosts, parseOwnBlock, missingManaged, extraneousManaged, detectConflicts, probeHostsWritable } from './lib/hosts.mjs';
 import { currentTakeover } from './lib/system-proxy.mjs';
 
 // 刻意不在模块级硬依赖 webServer/tools：纯 CLI 宿主里这两个服务不存在，
@@ -44,6 +45,7 @@ function dshHome() {
 
 let acc = null;               // 单例：bundle 在 profile 里只挂一份
 let smart = null;             // 智能加速控制器（巡检 / 自动换节点 / 自动验证）
+let adaptive = null;          // 自适应选路（直连 vs 加速的实测对比 + 链路粘滞）
 let watchdog = null;
 const lastLog = [];           // 环形日志，给管理页显示
 
@@ -106,16 +108,20 @@ const ops = {
   async start() {
     const r = await acc.start();
     log('info', `start → ${(r.checks ?? []).map((c) => `${c.id}:${c.ok ? 'ok' : c.detail}`).join(', ')}`);
-    if (r.ok && acc.config.smart !== false) {
-      smart.start();
-      // 开启后立刻自检一轮，把「以为开着、其实不通」的域名当场挑出来修掉。
-      selfCheck('start').catch(() => {});
+    if (r.ok) {
+      if (acc.config.smart !== false) {
+        smart.start();
+        // 开启后立刻自检一轮，把「以为开着、其实不通」的域名当场挑出来修掉。
+        selfCheck('start').catch(() => {});
+      }
+      adaptive.start().catch((e) => log('warn', `自适应选路启动失败: ${e?.message ?? e}`));
     }
     return r;
   },
 
   async stop() {
     smart.stop();
+    adaptive.stop();
     const r = await acc.stop();
     log('info', 'stopped & rolled back');
     return r;
@@ -466,9 +472,12 @@ export function apply(ctx) {
   acc = new Accelerator({ dir: join(dshHome(), 'storages', NS), logger: baseLogger });
   smart = new SmartController({ acc, log });
   acc.smart = smart;
+  adaptive = new AdaptiveRouter({ acc, log, store: acc.storage });
+  acc.adaptive = adaptive;
 
   // 智能加速的即时触发点：引擎报告「这个域名的候选池全挂了」→ 立刻换节点（有冷却保护）。
   acc.engine.on('exhausted', (info) => {
+    adaptive?.clearPin(info.host);
     if (!smart.enabled || !acc.config.enabled) return;
     smart.repair(info.host, { addDoh: true }).catch((e) => log('warn', `自动修复失败 ${info.host}: ${e?.message ?? e}`));
   });
@@ -477,7 +486,8 @@ export function apply(ctx) {
   // async 函数返回 Promise（不是函数）→ disposer 会失效。初始化排成 promise 链，
   // disposer 同步返回，内部尽力做异步回滚。
   ctx.effect(() => {
-    const boot = acc.init().then(async () => {
+    // 先把历史路由读进来再 init：hosts 首次写入就按「接管集」而不是全量（省掉一次重写）。
+    const boot = adaptive.hydrate().catch(() => {}).then(() => acc.init()).then(async () => {
       // 自愈：上次进程被强杀（没走 dispose）→ hosts 还指着我们但引擎没跑 → 立刻回滚。
       // 同理，残留 PAC（重启后接管状态是空的）也要清：留着 PAC 却关掉引擎，
       // 认系统代理的程序会被指到没人听的 8843 → 受管域名全打不开。
@@ -501,6 +511,7 @@ export function apply(ctx) {
             smart.start();
             await selfCheck('boot');       // 启动即量一次，不通的当场修
           }
+          adaptive.start().catch((e) => log('warn', `自适应选路启动失败: ${e?.message ?? e}`));
         }
       }
     }).catch((e) => log('error', `init 失败: ${e?.message ?? e}`));
@@ -517,21 +528,26 @@ export function apply(ctx) {
         } else if (!acc.hostsState.active) {
           log('warn', 'watchdog: 引擎在跑但 hosts 段被别人删了 → 重新写入');
           await acc.start().catch(() => {});   // start 幂等：端口已监听时只补 hosts/CA 检查
-        } else if (acc.config.takeover !== 'pac' && acc.config.takeover !== 'fixed') {
+        } else if (acc.config.takeover !== 'pac' && acc.config.takeover !== 'fixed' && (await probeHostsWritable())) {
           // 段还在，但可能被别家加速器重写后压在后面（Windows 取首个命中 → 等于没生效），
-          // 或者被它删掉几行。两者都靠 start() 的幂等重写修回来（applyHosts 会把我们的段
-          // 插到别家的段之前）。
-          const plain = acc.managedDomains().filter((d) => !d.includes('*'));
+          // 或者被它删掉几行；自适应把某域名切去直连后，旧条目也变成了「多出来的」。
+          // 三者都靠 start() 的幂等重写修回来（applyHosts 会把我们的段插到别家的段之前）。
+          //
+          // ★ 必须先确认 hosts 可写：本机 302 会把 ACL 收成 Users:(RX)，过去这里每 30 秒
+          //   重写一次、每次都 EPERM —— 日志刷屏，且「缺 N 条」永远补不齐。
+          const plain = acc.takeoverDomains();
           const text = await readHosts();
           const missing = missingManaged(text, plain);
+          const extraneous = extraneousManaged(text, plain);
           const shadowed = detectConflicts(text, plain).some((c) => c.severity === 'blocked');
-          if (missing.length > 0 || shadowed) {
-            log('warn', `watchdog: hosts 引导被别家加速器改动（缺 ${missing.length} 条${shadowed ? '，且被压在后面' : ''}）→ 重写`);
+          if (missing.length > 0 || extraneous.length > 0 || shadowed) {
+            log('warn', `watchdog: hosts 引导与接管集不一致（缺 ${missing.length} / 多 ${extraneous.length}${shadowed ? ' / 被压在后面' : ''}）→ 重写`);
             await acc.start().catch(() => {});
           }
         }
         // 智能定时器若被停掉（除 stop() 之外的路径），补起来，保证「智能加速」一直是活的。
         if (acc.config.smart !== false && !smart.timer) smart.start();
+        if (!adaptive.timer) adaptive.start().catch(() => {});
       } catch { /* 定时器里绝不外抛 */ }
     }, 30_000);
     if (watchdog.unref) watchdog.unref();
@@ -539,6 +555,7 @@ export function apply(ctx) {
     return () => {
       clearInterval(watchdog);
       smart.stop();
+      adaptive.stop();
       // 停用/卸载：尽力回滚。进程若在此之前被硬杀，下次启动由上面的自愈兜住。
       boot.then(() => (acc.engine.listening || acc.hostsState.active
         ? acc.stop().then(() => log('info', '已停用并回滚 hosts'))

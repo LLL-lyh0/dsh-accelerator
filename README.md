@@ -219,6 +219,14 @@ opencode.ai 200、openrouter.ai 200、api.steampowered.com 404），`git ls-remo
 | `autoStart` | `true` | DSH 启动时自动拉起（不用再点一次） |
 | `smart` | `true` | 智能巡检 + 自动换节点 + 自动复验 |
 | `smartIntervalMin` | `15` | 智能巡检间隔（分钟） |
+| `adaptive` | `true` | **自适应选路**：实测直连 vs 加速，能直连就直连；并按域名粘滞出口 IP |
+| `adaptiveIntervalMin` | `10` | 自适应对比周期（分钟），每轮抽查 `adaptiveSampleSize` 个域名 |
+| `adaptiveDwellMin` | `20` | 路由切换的最短驻留期（硬失败 / 加速器自身故障不受此限） |
+| `adaptiveDirectGoodMs` | `1500` | 直连这么快且不比加速慢 ⇒ 回直连 |
+| `adaptiveDirectBadMs` | `4000` | 直连这么慢 ⇒ 值得加速（且加速要快过 `improveRatio`） |
+| `adaptiveImproveRatio` | `0.6` | 加速要快到这个比例以内才算「值得切」 |
+| `adaptivePinTtlMin` | `30` | 链路粘滞时长（同一域名固定复用同一个出口 IP） |
+| `adaptivePinMaxFail` | `2` | 连续失败几次就解钉、重新竞速 |
 | `takeover` | `auto` | 接管方式：`auto` / `hosts` / `pac` / `fixed` |
 | `proxyHost` / `proxyPort` | `127.0.0.2` / `8843` | PAC / 固定代理模式的本地代理监听 |
 | `listenHost` / `listenPort` | `127.0.0.2` / `443` | `127.0.0.1:443` 常被 Steamcommunity_302 占用 |
@@ -230,6 +238,34 @@ opencode.ai 200、openrouter.ai 200、api.steampowered.com 404），`git ls-remo
 | `domainGroups` | `{}` | 每个域名的接管开关（`false` 关闭） |
 | `relaxRevocationCheck` | `false` | 兜底开关：把 `CertificateRevocation` 置 0（只对老式 WinINET 客户端有效；`curl.exe`/`git` 不读它） |
 
+## 自适应选路（能直连就直连 + 链路粘滞）
+
+默认行为是「受管域名一律走加速」。实测本机这 9 个域名直连大多能通、只是慢
+（`github.com` 12s / `steamcommunity.com` 7.7s / `openrouter.ai` 7.2s，经加速器 0.6~3.9s），
+一律 MITM 等于把正常流量也塞进中间人。自适应层解决两件事：
+
+1. **按域名在「直连」和「加速」之间选**：每 `adaptiveIntervalMin` 分钟抽查几个域名，
+   同时打「直连」和「经本机代理」两条路，按 `lib/adaptive.mjs` 里的规则决定。
+   - 直连失败 ⇒ **立刻**转加速（不等驻留期）；
+   - 加速不可用而直连可用 ⇒ **立刻**回直连（加速器自己坏了别拖累你）；
+   - 直连 ≤ `adaptiveDirectGoodMs` 且不比加速慢 ⇒ 回直连；
+   - 直连 > `adaptiveDirectBadMs` 且加速 ≤ 直连 × `adaptiveImproveRatio` ⇒ 转加速（连续两轮，或已过驻留期）。
+   - PAC 只下发「当前判定需要加速」的域名，其余 `DIRECT`。
+
+2. **链路粘滞（pin）**：原来每条新连接都重赛一次，浏览器一开 6~20 条连接就会在几秒内
+   把同一个站点分到不同出口 IP —— 会话/风控最先挂在这上面。现在某个域名一旦中继成功，
+   就把 `ip + sni` 钉住 `adaptivePinTtlMin` 分钟；只有**连续失败** `adaptivePinMaxFail` 次才解钉重赛。
+
+> **hosts 段与 PAC 现在共用同一个「接管集」**（`takeoverDomains()`）：通配模式、`domainGroups` 里关掉的组、
+> 以及自适应判定 direct 的域名都不写进 hosts —— 不会出现「判定直连了、hosts 还把人往代理上引」的残留。
+> 旧条目由看门狗检出 `extraneous` 后触发一次重写清除；且只有 hosts **确实可写**时才纠偏，
+> 避免 302 把 ACL 收成只读后每 30 秒 EPERM 重试把日志刷满。
+>
+> 本机当前 hosts 被 Steamcommunity_302 改成只读，实际跑的是 PAC 模式；想回到 hosts 模式需
+> `icacls "C:WindowsSystem32driversetchosts" /grant Users:F`（302 下次重写 hosts 会再改回去）。
+
+状态落在 `~/.dsh/storages/dsh-accelerator/adaptive.json`（每个域名一行：mode / 最近直连与加速耗时 / pin）。
+
 ## 自检
 
 ```bash
@@ -238,6 +274,8 @@ node lib/engine.selftest.mjs    # 引擎端到端（真实 200 + 客户端 TLS �
 node lib/proxy.selftest.mjs     # 代理/PAC 通路（CONNECT→MITM、盲隧道、PAC 正文、CRL、404）
 node test/client-smoke.mjs      # 设置页（真实 client.js 跑在 React/DOM 桩里，69 项断言）
 node test/hosts-smoke.mjs       # hosts 纯函数（回滚不变量 + 302/Watt 归因，28 项断言）
+node lib/adaptive.selftest.mjs  # 自适应决策纯函数（驻留期/防抖/解钉/落盘往返，25 项断言）
+node test/adaptive-smoke.mjs    # 自适应接线（decide 放行、PAC 裁剪、pin 生命周期，17 项断言）
 node test/status-shape.mjs      # status() 契约（含通配不进 hosts，19 项断言）
 node test/smart-smoke.mjs       # 智能修复的池子下限保护（存活不足时不缩池，13 项断言）
 node test/upstream-smoke.mjs    # 每域名上游覆盖 + 池子全挂回退（本地 SOCKS5 上游，6 项断言）
