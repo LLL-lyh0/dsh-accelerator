@@ -266,6 +266,11 @@ opencode.ai 200、openrouter.ai 200、api.steampowered.com 404），`git ls-remo
 
 状态落在 `~/.dsh/storages/dsh-accelerator/adaptive.json`（每个域名一行：mode / 最近直连与加速耗时 / pin）。
 
+> **代理接管是幂等的**：`applyPac` / `applyFixed` 发现注册表已经是目标状态就直接返回，
+> 不写注册表、也不调 `InternetSetOption` 广播。原因：`refreshWinInet()` 会让所有 WinINET 客户端
+> （含 Electron/Chromium 系）重新解析代理；周期性重复调用等于每 30 秒把全机网络配置抖一次，
+> 表现就是「间歇性网络不可用」。看门狗同理 —— 只有 hosts 确实可写时才纠偏。
+
 ## 自检
 
 ```bash
